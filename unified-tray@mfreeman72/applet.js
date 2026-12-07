@@ -110,6 +110,9 @@ function _setHighlight(actor, on) {
 function highlightSource(menu, open) {
     try {
         if (open) {
+            /* The "Keep the icon highlighted while its menu is open" setting */
+            if (_applet && _applet.highlightMenuIcon === false)
+                return;
             let actor = menu.sourceActor;
             if (menu._highlighted && menu._highlighted !== actor)
                 _setHighlight(menu._highlighted, false);
@@ -1160,24 +1163,36 @@ class TrayEntry {
         return this.actor;
     }
 
-    /* In panel edit mode only Shift/Ctrl + left button starts an icon drag; other presses move the applet itself */
+    /* Start dragging this icon (to reorder it). Returns true when the drag was started. */
+    _startIconDrag(event) {
+        if (!this._draggable)
+            return false;
+        let [x, y] = event.get_coords();
+        try {
+            /* Cinnamon's startDrag() takes the event itself (other versions: its timestamp) */
+            try {
+                this._draggable.startDrag(x, y, event);
+            } catch (e) {
+                this._draggable.startDrag(x, y, event.get_time());
+            }
+        } catch (e) {
+            warn("could not start dragging " + this.displayName(), e);
+        }
+        return true;
+    }
+
+    /* In panel edit mode Shift/Ctrl + left button drags an icon; other presses move the applet itself */
     _onEditPress(event) {
         let mods = Clutter.ModifierType.SHIFT_MASK | Clutter.ModifierType.CONTROL_MASK;
-        if (this._draggable && event.get_button() === Clutter.BUTTON_PRIMARY && (event.get_state() & mods)) {
-            let [x, y] = event.get_coords();
-            try {
-                /* Cinnamon's startDrag() takes the event itself (other versions: its timestamp) */
-                try {
-                    this._draggable.startDrag(x, y, event);
-                } catch (e) {
-                    this._draggable.startDrag(x, y, event.get_time());
-                }
-            } catch (e) {
-                warn("could not start dragging " + this.displayName(), e);
-            }
+        if (event.get_button() === Clutter.BUTTON_PRIMARY && (event.get_state() & mods) && this._startIconDrag(event))
             return EVENT_STOP;
-        }
         return EVENT_PROPAGATE;
+    }
+
+    /* Ctrl + left button: the press that starts an icon drag when reordering is allowed at any time */
+    _isReorderPress(event) {
+        return this.applet.reorderAnywhere && event.get_button() === Clutter.BUTTON_PRIMARY &&
+            !!(event.get_state() & Clutter.ModifierType.CONTROL_MASK);
     }
 
     /* ---- layout / icon (ported from xapp-status@cinnamon.org) ---- */
@@ -1299,6 +1314,8 @@ class TrayEntry {
         }
         if (global.settings.get_boolean("panel-edit-mode"))
             return this._onEditPress(event);
+        if (this._isReorderPress(event) && this._startIconDrag(event))
+            return EVENT_STOP;
 
         let button = event.get_button();
         if (button == Clutter.BUTTON_SECONDARY && (event.get_state() & Clutter.ModifierType.CONTROL_MASK)) {
@@ -2520,6 +2537,9 @@ class EmbeddedEntry extends TrayEntry {
         if (global.settings.get_boolean("panel-edit-mode"))
             return false;   // editing the panel: nothing goes to the application
         let etype = event.type();
+        /* Ctrl + left press starts an icon drag instead (when reordering is allowed at any time) */
+        if (etype === Clutter.EventType.BUTTON_PRESS && this._isReorderPress(event))
+            return false;
 
         /* Ctrl+right click belongs to the applet's own context menu */
         if ((etype === Clutter.EventType.BUTTON_PRESS || etype === Clutter.EventType.BUTTON_RELEASE) &&
@@ -2543,12 +2563,28 @@ class EmbeddedEntry extends TrayEntry {
             this.actor.remove_style_pseudo_class("hover");
         }
 
+        /*
+         * Exactly what the stock System Tray applet does with an event: the icon hands it on to the
+         * application's window (the modal calls are the stock applet's, around the press)
+         */
+        if (etype === Clutter.EventType.BUTTON_PRESS) {
+            try {
+                global.begin_modal(Meta.ModalOptions.POINTER_ALREADY_GRABBED, event.time);
+            } catch (e) { /* the click must reach the application anyway */ }
+        }
+        let ret;
         try {
-            return icon.handle_event(etype, event);
+            ret = icon.handle_event(etype, event);
         } catch (e) {
             warn("could not pass an event on to the legacy tray icon " + this.role, e);
-            return false;
+            ret = false;
         }
+        if (etype === Clutter.EventType.BUTTON_PRESS) {
+            try {
+                global.end_modal(event.time);
+            } catch (e) { /* no modal state was started */ }
+        }
+        return ret;
     }
 
     /* Same sizing as systray@cinnamon.org */
@@ -2727,12 +2763,18 @@ class UnifiedTrayApplet extends Applet.Applet {
         for (let [key, prop] of [
             ["left-click-action", "leftClickAction"], ["hidden-icons", "hiddenIcons"],
             ["right-click-native", "rightClickNative"], ["hide-open-for", "hideOpenFor"],
-            ["learned-no-open", "learnedNoOpen"], ["icon-order", "iconOrder"],
+            ["learned-no-open", "learnedNoOpen"], ["icon-order", "iconOrder"], ["reorder-mode", "reorderMode"],
+            ["highlight-menu-icon", "highlightMenuIcon"],
             ["autohide-enabled", "autohideEnabled"], ["autohide-hours", "autohideHours"],
             ["autohide-button-position", "autohideButtonPosition"], ["autohide-menu-items", "autohideMenuItems"],
             ["autohide-visit-minutes", "autohideVisitMinutes"]
         ])
             this.settings.bind(key, prop, cb);
+    }
+
+    /* Reordering icons with Ctrl + drag outside panel edit mode too (the setting's second choice) */
+    get reorderAnywhere() {
+        return this.reorderMode === "always";
     }
 
     /* "Open <application>" entries belong to the "Show the menu" mode of the left-click setting */
@@ -3178,7 +3220,7 @@ class UnifiedTrayApplet extends Applet.Applet {
         return true;
     }
 
-    toggleMenuFor(entry) {
+    toggleMenuFor(entry, animate) {
         if (this.menu.isOpen) {
             this.menu.close(true);
             return;
@@ -3205,7 +3247,7 @@ class UnifiedTrayApplet extends Applet.Applet {
             this._newMenu();
             this.menu.sourceActor = entry.actor;
             this._renderMenu();
-            this.menu.open(true);
+            this.menu.open(animate !== false);
         };
         /* Never leave the user without a menu because an application answers slowly */
         watchdog = Mainloop.timeout_add(3500, () => {
@@ -3217,6 +3259,39 @@ class UnifiedTrayApplet extends Applet.Applet {
             return false;
         });
         entry.prepareMenu(finish);
+    }
+
+    /*
+     * Used by the Don't Eat Clicks extension when the pointer rests on this applet: open the menu of
+     * the actor under the pointer without a click. Returns true when this applet owns that actor (the
+     * menu is open or opening), false to leave the normal click path alone.
+     */
+    openMenuForActor(actor, animate) {
+        let entry = actor ? actor._delegate : null;
+        if (entry && !entry.destroyed && entry.applet === this) {
+            if (this.menu.isOpen && this.menuEntry === entry)
+                return true;
+            /* This icon's click is forwarded to the application, it does not open a panel menu */
+            if (typeof entry.forwardsRaw === "function" && entry.forwardsRaw(Clutter.BUTTON_PRIMARY))
+                return false;
+            if (this.menu.isOpen)
+                this.menu.close(false);
+            this.toggleMenuFor(entry, animate);
+            return true;
+        }
+
+        /* The hidden icons button */
+        if (actor && this.overflowButton &&
+            (actor === this.overflowButton || this.overflowButton.contains(actor))) {
+            if (this.overflowMenu && this.overflowMenu.isOpen)
+                return true;
+            if (this.menu.isOpen)
+                this.menu.close(false);
+            this.openOverflow(animate);
+            return !!this.overflowMenu && this.overflowMenu.isOpen;
+        }
+
+        return false;
     }
 
     /* Available height for a menu opened from this entry (so long menus scroll instead of leaving the screen) */
@@ -3850,7 +3925,7 @@ class UnifiedTrayApplet extends Applet.Applet {
             x_expand: true,
             y_expand: true
         });
-        this.overflowIcon = new St.Icon({ icon_type: St.IconType.SYMBOLIC, x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER });
+        this.overflowIcon = new St.Icon({ icon_type: St.IconType.SYMBOLIC, y_align: Clutter.ActorAlign.CENTER });
         button.add_actor(this.overflowIcon);
         this._overflowTooltip = new Tooltips.PanelItemTooltip({ actor: button }, _("Hidden icons"), this.orientation);
         button.connect("button-press-event", (a, event) => this._onOverflowPress(event));
@@ -3884,17 +3959,6 @@ class UnifiedTrayApplet extends Applet.Applet {
         }
         this.overflowIcon.icon_name = name;
         this.overflowIcon.icon_size = this.getPanelIconSize(St.IconType.SYMBOLIC);
-
-        /* Like the tray icons (setOrientation), the button takes the theme's vertical applet-box style on
-         * side panels; otherwise its horizontal padding makes it wider than the panel, which widens the
-         * whole column and pushes every icon off-centre. */
-        if (isVertical(this.orientation)) {
-            this.overflowButton.vertical = true;
-            this.overflowButton.add_style_class_name("vertical");
-        } else {
-            this.overflowButton.vertical = false;
-            this.overflowButton.remove_style_class_name("vertical");
-        }
     }
 
     /* The button is shown while at least one icon is hidden */
@@ -3966,7 +4030,7 @@ class UnifiedTrayApplet extends Applet.Applet {
      * There they are pictures only: the menu item takes the click, the menu closes, the icon goes back to
      * the panel (it was used) and the click is repeated on it there.
      */
-    openOverflow() {
+    openOverflow(animate) {
         let hidden = this.manager_container.get_children()
             .map(a => a._delegate)
             .filter(e => e instanceof TrayEntry && e.autoHidden && !e.destroyed);
@@ -3984,7 +4048,7 @@ class UnifiedTrayApplet extends Applet.Applet {
                 warn("could not add " + entry.displayName() + " to the hidden icons menu", e);
             }
         }
-        this.overflowMenu.open(true);
+        this.overflowMenu.open(animate !== false);
     }
 
     _makeOverflowItem(entry) {

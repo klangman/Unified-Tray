@@ -27,6 +27,8 @@
             "title": "Click behaviour",
             "keys": [
                 "left-click-action",
+                "reorder-mode",
+                "highlight-menu-icon",
                 "right-click-native"
             ]
         },
@@ -155,5 +157,21 @@
     "icon-order": {
         "type": "generic",
         "default": ""
+    },
+    "reorder-mode": {
+        "type": "combobox",
+        "default": "edit",
+        "description": "Reorder icons by dragging",
+        "tooltip": "Drag an icon with the left button while holding Ctrl (or Shift) to move it. Choose whether this works only while the panel is in panel edit mode, or at any time.",
+        "options": {
+            "Only in panel edit mode (Ctrl or Shift + drag)": "edit",
+            "At any time (Ctrl + drag)": "always"
+        }
+    },
+    "highlight-menu-icon": {
+        "type": "switch",
+        "default": true,
+        "description": "Keep the icon highlighted while its menu is open",
+        "tooltip": "The icon stays lit (as if hovered) while its menu is open, so you can tell which icon the menu belongs to."
     }
 }
